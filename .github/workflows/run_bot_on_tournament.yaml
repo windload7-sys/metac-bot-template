@@ -5,7 +5,7 @@ on:
   schedule:
     - cron: "7,27,47 * * * *" # every 20 min, offset off the hour. Make sure to skip already-forecasted questions!
 
-# Add concurrency group to prevent parallel runs
+# Add concurrency group to prevent parallel runs (schedule re-registered on fork 2026-12-06)
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
