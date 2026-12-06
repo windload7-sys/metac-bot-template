@@ -144,8 +144,8 @@ class FallTemplateBot2026(ForecastBot):
                 or researcher == "asknews/deep-research/medium-depth"
                 or researcher == "asknews/deep-research/high-depth"
             ):
-                research = await AskNewsSearcher().call_preconfigured_version(
-                    researcher, prompt
+                research = await self._asknews_with_fallback(
+                    question, researcher, prompt
                 )
             elif researcher.startswith("smart-searcher"):
                 model_name = researcher.removeprefix("smart-searcher/")
@@ -165,6 +165,30 @@ class FallTemplateBot2026(ForecastBot):
                 research = await self.get_llm("researcher", "llm").invoke(prompt)
             logger.info(f"Found Research for URL {question.page_url}:\n{research}")
             return research
+
+    # OpenRouter web search (~$0.01/search) used whenever AskNews cannot answer:
+    # no key, credits/wallet used up, rate limit, outage, or zero articles found.
+    # Keeps every question researched instead of forecasting blind.
+    _research_fallback_model = "openrouter/openai/gpt-4.1-mini:online"
+
+    async def _asknews_with_fallback(
+        self, question: MetaculusQuestion, preset: str, prompt: str
+    ) -> str:
+        try:
+            research = await AskNewsSearcher().call_preconfigured_version(
+                preset, prompt
+            )
+            if "No articles were found" not in research:
+                return research
+            reason = "no articles found"
+        except Exception as error:
+            reason = f"{type(error).__name__}: {str(error)[:200]}"
+        logger.warning(
+            f"AskNews research failed for {question.page_url} ({reason}); "
+            f"falling back to {self._research_fallback_model}"
+        )
+        fallback = GeneralLlm(model=self._research_fallback_model, temperature=0.1)
+        return await fallback.invoke(self._get_research_prompt(question, fallback))
 
     @staticmethod
     def _get_research_prompt(
@@ -718,17 +742,24 @@ if __name__ == "__main__":
         folder_to_save_reports_to=None,
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
-        # llms={
-        #     "default": GeneralLlm(
-        #         model="openrouter/openai/gpt-4o",
-        #         temperature=0.3,
-        #         timeout=40,
-        #         allowed_tries=2,
-        #     ),
-        #     "summarizer": "openai/gpt-4o-mini",
-        #     "researcher": "asknews/news-summaries",
-        #     "parser": "openai/gpt-4o-mini",
-        # },
+        # Cheap smoke-test models (all via OpenRouter). Swap "default" to a
+        # stronger model before real tournament runs.
+        llms={
+            "default": GeneralLlm(
+                model="openrouter/openai/gpt-4o-mini",
+                temperature=0.3,
+                timeout=60,
+                allowed_tries=2,
+            ),
+            "summarizer": "openrouter/openai/gpt-4o-mini",
+            # AskNews news search (ASKNEWS_API_KEY in .env): measured 6 credits
+            # per question on 2026-12-05 (6 latest + 10 historical articles),
+            # paid from the 25 free monthly credits, then the free $15 wallet
+            # balance ($0.025/credit); no card on file, so it cannot bill.
+            # If AskNews fails, _asknews_with_fallback uses OpenRouter search.
+            "researcher": "asknews/news-summaries",
+            "parser": "openrouter/openai/gpt-4o-mini",
+        },
     )
 
     # Per-mode tournament URL shown in the summary banner footer. These
