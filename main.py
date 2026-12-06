@@ -396,6 +396,7 @@ class FallTemplateBot2026(ForecastBot):
             Formatting Instructions:
             - Please notice the units requested and give your answer in these units (e.g. whether you represent a number as 1,000,000 or 1 million).
             - Never use scientific notation.
+            - Write every percentile value as a plain number with all its digits, already converted into the units above (no words or suffixes like thousand, million, billion, trillion, k, M, B, T). Each value should be on the same scale as the lower and upper bounds above.
             - Always start with a smaller number (more negative if negative) and then increase from there. The value for percentile 10 should always be less than the value for percentile 20, and so on.
 
             Before answering you write:
