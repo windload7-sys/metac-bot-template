@@ -1034,7 +1034,46 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def verify_metaculus_auth() -> str:
+    """Return the logged-in Metaculus username, or raise if no valid token reaches Metaculus.
+
+    Anonymous GETs on /posts/ succeed, so without this check a missing token
+    (e.g. a cloud network secret that is not attached) would only surface at
+    submit time, after all the research was done.
+    """
+    me = http_json(
+        "GET",
+        f"{METACULUS_BASE_URL}/users/me/",
+        headers=get_metaculus_headers(require_auth=True),
+        timeout=20,
+        max_retries=1,
+    )
+    username = str((me or {}).get("username") or "").strip()
+    if not username:
+        raise RuntimeError("Metaculus /users/me/ returned no username")
+    return username
+
+
+def cmd_whoami(args: argparse.Namespace) -> int:
+    try:
+        print(f"Metaculus auth OK: {verify_metaculus_auth()}")
+        return 0
+    except Exception as exc:
+        print(f"AUTH FAILED: {exc}", file=sys.stderr)
+        return 3
+
+
 def cmd_fetch(args: argparse.Namespace) -> int:
+    if not args.skip_auth_check:
+        try:
+            print(f"Metaculus auth OK: {verify_metaculus_auth()}")
+        except Exception as exc:
+            print(
+                f"AUTH FAILED: no valid Metaculus token reached www.metaculus.com ({exc}). "
+                "Stop here: forecasts cannot be submitted.",
+                file=sys.stderr,
+            )
+            return 3
     tournaments = discover_tournaments(
         mode=args.mode,
         explicit=[t for t in args.tournaments.split(",") if t.strip()]
@@ -1259,7 +1298,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_fet.add_argument("--limit", type=int, default=None)
     p_fet.add_argument("--with-asknews", action="store_true")
     p_fet.add_argument("--out", default="/tmp/metac_questions.json")
+    p_fet.add_argument(
+        "--skip-auth-check",
+        action="store_true",
+        help="Do not call /users/me/ before fetching",
+    )
     p_fet.set_defaults(func=cmd_fetch)
+
+    p_who = sub.add_parser("whoami", help="Check that the Metaculus token works")
+    p_who.set_defaults(func=cmd_whoami)
 
     p_val = sub.add_parser("validate", help="Validate predictions JSON")
     p_val.add_argument("--questions", required=True)
