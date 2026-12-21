@@ -467,13 +467,12 @@ def fetch_open_questions(
                 time.sleep(1.5)
             data = http_json("GET", next_url, headers=headers)
             for post in data.get("results") or []:
+                candidates: list[dict[str, Any]] = []
                 for rec in unpack_post_to_questions(post, tid, now_utc=now):
                     qid = rec["question_id"]
                     if qid in seen_qids:
                         continue
                     if question_ids and qid not in question_ids:
-                        continue
-                    if not include_forecasted and rec["already_forecasted"]:
                         continue
                     close_dt = parse_iso_utc(rec.get("close_time"))
                     if close_dt is not None:
@@ -481,7 +480,28 @@ def fetch_open_questions(
                         rec["minutes_until_close"] = round(mins_left, 1)
                         if mins_left < min_minutes_left:
                             continue
-                    seen_qids.add(qid)
+                    candidates.append(rec)
+                if not candidates:
+                    continue
+                if not include_forecasted:
+                    # The list endpoint omits my_forecasts, so every question would
+                    # look unforecasted. Only the post detail endpoint carries it.
+                    time.sleep(0.5)
+                    detail = http_json(
+                        "GET", f"{METACULUS_BASE_URL}/posts/{post['id']}/", headers=headers
+                    )
+                    forecasted = {
+                        r["question_id"]
+                        for r in unpack_post_to_questions(detail, tid, now_utc=now)
+                        if r["already_forecasted"]
+                    }
+                    for rec in candidates:
+                        rec["already_forecasted"] = rec["question_id"] in forecasted
+                    candidates = [
+                        r for r in candidates if r["question_id"] not in forecasted
+                    ]
+                for rec in candidates:
+                    seen_qids.add(rec["question_id"])
                     questions.append(rec)
             next_url = data.get("next")
             pages += 1
