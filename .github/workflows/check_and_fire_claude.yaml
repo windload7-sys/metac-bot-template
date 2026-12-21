@@ -1,0 +1,175 @@
+name: Watch Metaculus and fire Claude Routine (0-token watcher)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Target mode (tournament or test_questions)"
+        type: choice
+        options:
+          - tournament
+          - test_questions
+        default: tournament
+      dry_run_fire:
+        description: "Check Metaculus and print /fire payload without calling Anthropic"
+        type: boolean
+        default: false
+      dry_run_bot:
+        description: "Tell the Claude Routine to run submit with --dry-run"
+        type: boolean
+        default: false
+      force_fire:
+        description: "Ignore deduplication cooldown and retry cap"
+        type: boolean
+        default: false
+  schedule:
+    # Fallback schedule (GitHub Actions throttles frequent crons; use cron-job.org -> workflow_dispatch every 20m for 24/7 precision)
+    - cron: "7,27,47 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-and-fire-claude
+  cancel-in-progress: false
+
+jobs:
+  watch_and_fire:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Check Metaculus for unforecasted open questions (0 LLM tokens)
+        id: check
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          METACULUS_TOURNAMENTS: ${{ vars.METACULUS_TOURNAMENTS }}
+          TARGET_MODE: ${{ inputs.mode || 'tournament' }}
+        run: |
+          python3 claude_bot.py check --mode "$TARGET_MODE" --min-minutes-left 10 --out /tmp/check.json
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, time
+          d = json.load(open("/tmp/check.json", encoding="utf-8"))
+          print(f"count={d['unforecasted_count']}")
+          print(f"mode={os.environ['TARGET_MODE']}")
+          print(f"now_ts={int(time.time())}")
+          PY
+
+      - name: Restore global per-mode deduplication state
+        if: steps.check.outputs.count != '0'
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/claude-fired-state
+          key: claude-fired-${{ steps.check.outputs.mode }}-${{ steps.check.outputs.now_ts }}
+          restore-keys: |
+            claude-fired-${{ steps.check.outputs.mode }}-
+
+      - name: Evaluate subset-safe cooldown and max retry cap
+        id: cooldown
+        if: steps.check.outputs.count != '0'
+        env:
+          FORCE_FIRE: ${{ inputs.force_fire }}
+          NOW_TS: ${{ steps.check.outputs.now_ts }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          from pathlib import Path
+
+          force = os.environ.get("FORCE_FIRE", "").lower() == "true"
+          now = int(os.environ["NOW_TS"])
+          cooldown_sec = 2700  # 45 minutes
+          max_attempts_per_qid = 3
+
+          check = json.loads(Path("/tmp/check.json").read_text(encoding="utf-8"))
+          current_qids = sorted(int(q) for q in check.get("question_ids") or [])
+
+          state_path = Path("/tmp/claude-fired-state/state.json")
+          prev = {"fired_at": 0, "question_ids": [], "attempts": {}}
+          if state_path.is_file():
+              try:
+                  prev = json.loads(state_path.read_text(encoding="utf-8"))
+              except Exception:
+                  pass
+
+          prev_qids = set(int(q) for q in prev.get("question_ids") or [])
+          prev_attempts = {str(k): int(v) for k, v in (prev.get("attempts") or {}).items()}
+          age = now - int(prev.get("fired_at") or 0)
+
+          # Keep attempt counts only for currently open unforecasted questions
+          active_attempts = {str(q): prev_attempts.get(str(q), 0) for q in current_qids}
+          eligible_qids = [q for q in current_qids if active_attempts[str(q)] < max_attempts_per_qid]
+          new_qids = [q for q in eligible_qids if q not in prev_qids]
+
+          should_fire = False
+          reason = ""
+          if force:
+              should_fire = True
+              reason = "force_fire enabled"
+              eligible_qids = current_qids
+          elif not eligible_qids:
+              should_fire = False
+              reason = f"all {len(current_qids)} open qids reached max retry cap ({max_attempts_per_qid})"
+          elif new_qids:
+              should_fire = True
+              reason = f"newly detected unforecasted qids: {new_qids}"
+          elif age < cooldown_sec:
+              should_fire = False
+              reason = f"all open qids are subset of last fire {age}s ago (< {cooldown_sec}s cooldown)"
+          else:
+              should_fire = True
+              reason = f"previous fire was {age}s ago; retrying eligible qids {eligible_qids}"
+
+          # Prepare next state file (saved only if /fire succeeds)
+          if should_fire:
+              next_attempts = dict(active_attempts)
+              for q in eligible_qids:
+                  next_attempts[str(q)] = next_attempts.get(str(q), 0) + 1
+              next_state = {
+                  "fired_at": now,
+                  "question_ids": sorted(set(prev_qids | set(eligible_qids)) if age < cooldown_sec else set(eligible_qids)),
+                  "attempts": next_attempts,
+              }
+              Path("/tmp/next_state.json").write_text(json.dumps(next_state, indent=2), encoding="utf-8")
+
+          print(f"should_fire={'true' if should_fire else 'false'}")
+          print(f"reason={reason}")
+          PY
+
+      - name: Log skip decision
+        if: steps.check.outputs.count == '0' || steps.cooldown.outputs.should_fire == 'false'
+        env:
+          COUNT: ${{ steps.check.outputs.count }}
+          REASON: ${{ steps.cooldown.outputs.reason }}
+        run: |
+          echo "Skipped Claude Routine fire (count=${COUNT}, reason=${REASON:-no open unforecasted questions})."
+
+      - name: Fire Claude Cloud Routine
+        id: fire
+        if: steps.check.outputs.count != '0' && steps.cooldown.outputs.should_fire == 'true'
+        env:
+          CLAUDE_ROUTINE_FIRE_URL: ${{ secrets.CLAUDE_ROUTINE_FIRE_URL }}
+          CLAUDE_ROUTINE_TOKEN: ${{ secrets.CLAUDE_ROUTINE_TOKEN }}
+          DRY_RUN_FIRE: ${{ inputs.dry_run_fire }}
+          DRY_RUN_BOT: ${{ inputs.dry_run_bot }}
+        run: |
+          EXTRA_ARGS=""
+          if [ "$DRY_RUN_FIRE" = "true" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --dry-run"
+          fi
+          if [ "$DRY_RUN_BOT" = "true" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --dry-run-bot"
+          fi
+          python3 fire_claude_routine.py --check-file /tmp/check.json $EXTRA_ARGS
+          if [ "$DRY_RUN_FIRE" != "true" ]; then
+            mkdir -p /tmp/claude-fired-state
+            cp /tmp/next_state.json /tmp/claude-fired-state/state.json
+          fi
+
+      - name: Save global per-mode deduplication state
+        if: steps.fire.outcome == 'success' && inputs.dry_run_fire != true
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/claude-fired-state
+          key: claude-fired-${{ steps.check.outputs.mode }}-${{ steps.check.outputs.now_ts }}
