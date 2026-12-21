@@ -91,10 +91,13 @@ def get_metaculus_headers(require_auth: bool = True) -> dict[str, str]:
         "User-Agent": USER_AGENT,
     }
     token = _real_env("METACULUS_TOKEN")
-    proxy_auth = os.getenv("METACULUS_PROXY_AUTH", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
+    truthy = ("1", "true", "yes")
+    # In a Claude cloud session the token comes from a network secret that the
+    # egress proxy adds to www.metaculus.com requests, so no header is sent here.
+    # verify_metaculus_auth() (run by fetch) confirms the secret really is attached.
+    proxy_auth = (
+        os.getenv("METACULUS_PROXY_AUTH", "").strip().lower() in truthy
+        or os.getenv("CLAUDE_CODE_REMOTE", "").strip().lower() in truthy
     )
     if token:
         headers["Authorization"] = f"Token {token}"
