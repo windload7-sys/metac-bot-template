@@ -10,6 +10,8 @@ Subcommands:
   check     Fast 0-token watcher check for open unforecasted questions.
   fetch     Fetch full open unforecasted question details (+ optional AskNews).
   validate  Strictly validate a predictions JSON file & build Metaculus CDFs.
+  combine   Merge the independent forecasts of one question folder.
+  finish    Apply the review to a question folder and submit its forecast.
   submit    Validate and submit forecasts + private reasoning comments.
 """
 from __future__ import annotations
@@ -20,6 +22,7 @@ import json
 import math
 import os
 import re
+import statistics
 import sys
 import time
 import urllib.error
@@ -46,6 +49,11 @@ _PLACEHOLDER_VALUES = {
 DEFAULT_CDF_SIZE = 201
 DEFAULT_INBOUND_OUTCOME_COUNT = DEFAULT_CDF_SIZE - 1
 MAX_NUMERIC_PMF_VALUE = 0.2
+MAX_LISTED_OUTCOMES = 60  # Discrete questions up to this size list every outcome
+
+# Independent forecasters per question. A season shares $50,000, a MiniBench round $1,000.
+SEASON_FORECASTERS = 3
+MINIBENCH_FORECASTERS = 1
 
 
 # ---------------------------------------------------------------------------
@@ -188,6 +196,57 @@ def parse_iso_utc(ts: str | int | float | None) -> datetime | None:
 # ---------------------------------------------------------------------------
 
 
+def expected_season_slugs(now_utc: datetime) -> list[str]:
+    """Slugs of the FutureEval seasons whose questions could be open around `now_utc`.
+
+    A season can be missing from /projects/tournaments/ until it opens (Spring 2027
+    was), although its slug already works. Ranges overlap on purpose: a season that
+    does not exist yet is simply skipped.
+    """
+    y, m = now_utc.year, now_utc.month
+    slugs: list[str] = []
+    if m == 1:
+        slugs.append(f"fall-futureeval-{y - 1}")
+    if m <= 6:
+        slugs.append(f"spring-futureeval-{y}")
+    if 5 <= m <= 10:
+        slugs.append(f"summer-futureeval-{y}")
+    if m >= 9:
+        slugs.append(f"fall-futureeval-{y}")
+    if m == 12:
+        slugs.append(f"spring-futureeval-{y + 1}")
+    return slugs
+
+
+def _find_unlisted_seasons(
+    now_utc: datetime, listed: set[str], headers: dict[str, str]
+) -> list[str]:
+    """Look up expected seasons that the tournament list does not show."""
+    found: list[str] = []
+    for slug in expected_season_slugs(now_utc):
+        if slug in listed:
+            continue
+        try:
+            info = http_json(
+                "GET",
+                f"{METACULUS_BASE_URL}/projects/tournaments/{slug}/",
+                headers=headers,
+                timeout=20,
+                max_retries=2,
+            )
+        except Exception as exc:
+            if "HTTP 404" in str(exc):
+                continue  # Not created yet
+            # Unsure: keep it. fetch skips a tournament that Metaculus rejects.
+            print(f"[warn] Could not look up season {slug} ({exc}).", file=sys.stderr)
+            found.append(slug)
+            continue
+        close_dt = parse_iso_utc((info or {}).get("close_date"))
+        if close_dt is None or close_dt >= now_utc - timedelta(days=7):
+            found.append(slug)
+    return found
+
+
 def discover_tournaments(
     mode: str = "tournament",
     explicit: list[str] | None = None,
@@ -205,9 +264,10 @@ def discover_tournaments(
 
     now = now_utc or datetime.now(timezone.utc)
     found: list[str] = []
+    listed: set[str] = set()
+    headers = get_metaculus_headers(require_auth=False)
 
     try:
-        headers = get_metaculus_headers(require_auth=False)
         data = http_json(
             "GET",
             f"{METACULUS_BASE_URL}/projects/tournaments/?limit=100",
@@ -221,6 +281,8 @@ def discover_tournaments(
             name = str(p.get("name") or "")
             slug = str(p.get("slug") or "")
             pid = p.get("id")
+            if slug:
+                listed.add(slug)
             if "futureeval bot tournament" not in name.lower():
                 continue
             close_dt = parse_iso_utc(p.get("close_date"))
@@ -237,10 +299,13 @@ def discover_tournaments(
                 found.append(ident)
     except Exception as exc:
         print(
-            f"[warn] Auto-discovery of tournaments failed ({exc}); using fallback.",
+            f"[warn] Auto-discovery of tournaments failed ({exc}); using season names.",
             file=sys.stderr,
         )
-        found.append("fall-futureeval-2026")
+
+    for slug in _find_unlisted_seasons(now, listed, headers):
+        if slug not in found:
+            found.append(slug)
 
     if "minibench" not in found:
         found.append("minibench")
@@ -358,6 +423,11 @@ def _normalize_question_record(
         record["open_upper_bound"] = bool(open_upper)
         record["zero_point"] = float(zero_point) if zero_point is not None else None
         record["cdf_size"] = cdf_size
+        if q_type == "discrete" and None not in (range_min, range_max):
+            values = discrete_outcomes(record)
+            record["outcome_step"] = _tidy((float(range_max) - float(range_min)) / len(values))
+            if len(values) <= MAX_LISTED_OUTCOMES:
+                record["outcomes"] = values
         if q_type == "date" and record["lower_bound"] is not None and record["upper_bound"] is not None:
             record["lower_bound_iso"] = datetime.fromtimestamp(
                 record["lower_bound"], tz=timezone.utc
@@ -453,10 +523,9 @@ def fetch_open_questions(
     now = datetime.now(timezone.utc)
     seen_qids: set[int] = set()
     questions: list[dict[str, Any]] = []
+    failures: list[str] = []
 
-    for idx, tid in enumerate(tournaments):
-        if idx > 0:
-            time.sleep(1.5)
+    def read_tournament(tid: str) -> None:
         params = urllib.parse.urlencode(
             {"tournaments": tid, "statuses": "open", "limit": 100}
         )
@@ -466,7 +535,10 @@ def fetch_open_questions(
             if pages > 0:
                 time.sleep(1.5)
             data = http_json("GET", next_url, headers=headers)
-            for post in data.get("results") or []:
+            results = data.get("results") or []
+            if not results:
+                break  # Metaculus sends a "next" link even after the last page
+            for post in results:
                 candidates: list[dict[str, Any]] = []
                 for rec in unpack_post_to_questions(post, tid, now_utc=now):
                     qid = rec["question_id"]
@@ -487,9 +559,19 @@ def fetch_open_questions(
                     # The list endpoint omits my_forecasts, so every question would
                     # look unforecasted. Only the post detail endpoint carries it.
                     time.sleep(0.5)
-                    detail = http_json(
-                        "GET", f"{METACULUS_BASE_URL}/posts/{post['id']}/", headers=headers
-                    )
+                    try:
+                        detail = http_json(
+                            "GET",
+                            f"{METACULUS_BASE_URL}/posts/{post['id']}/",
+                            headers=headers,
+                        )
+                    except Exception as exc:
+                        # Keep the question: submit checks again before posting.
+                        print(
+                            f"[warn] Could not read post {post['id']} ({exc}); keeping it.",
+                            file=sys.stderr,
+                        )
+                        detail = {}
                     forecasted = {
                         r["question_id"]
                         for r in unpack_post_to_questions(detail, tid, now_utc=now)
@@ -505,6 +587,17 @@ def fetch_open_questions(
                     questions.append(rec)
             next_url = data.get("next")
             pages += 1
+
+    for idx, tid in enumerate(tournaments):
+        if idx > 0:
+            time.sleep(1.5)
+        try:
+            read_tournament(tid)
+        except Exception as exc:
+            failures.append(f"{tid}: {exc}")
+            print(f"[warn] Could not read tournament {tid} ({exc}).", file=sys.stderr)
+    if failures and len(failures) == len(tournaments):
+        raise RuntimeError("No tournament could be read: " + " | ".join(failures))
 
     # Forecast soonest-closing questions first!
     questions.sort(
@@ -804,26 +897,156 @@ def build_standardized_cdf(
             raise ValueError(f"Failed to interpolate CDF at location {loc:.4f}")
         raw_cdf.append(val_found)
 
-    cdf = _standardize_cdf(
+    return _finish_cdf(
         raw_cdf,
+        cdf_size=cdf_size,
         open_lower_bound=open_lower_bound,
         open_upper_bound=open_upper_bound,
     )
 
-    # Final hard validation matching Metaculus server constraints
+
+def _check_cdf(
+    cdf: list[float], *, cdf_size: int, open_lower_bound: bool, open_upper_bound: bool
+) -> None:
+    """Raise ValueError unless the CDF meets the Metaculus server constraints."""
     if len(cdf) != cdf_size:
         raise ValueError(f"Expected CDF length {cdf_size}, got {len(cdf)}")
+    min_step = 0.01 / (cdf_size - 1)
     max_cap = _get_max_pmf_value(cdf_size, include_wiggle_room=False)
     for i in range(len(cdf)):
         if not (0.0 <= cdf[i] <= 1.0):
             raise ValueError(f"CDF[{i}]={cdf[i]} out of [0, 1]")
         if i > 0:
             step = cdf[i] - cdf[i - 1]
-            if step < 5e-5 - 1e-9:
+            if step < min_step - 1e-9:
                 raise ValueError(f"CDF step too small at {i}: {step}")
             if step > max_cap + 1e-6:
                 raise ValueError(f"CDF step too tall at {i}: {step} > {max_cap}")
+    if open_lower_bound and cdf[0] < 0.001 - 1e-9:
+        raise ValueError(f"CDF[0]={cdf[0]} must be >= 0.001 with an open lower bound")
+    if open_upper_bound and cdf[-1] > 0.999 + 1e-9:
+        raise ValueError(f"CDF[-1]={cdf[-1]} must be <= 0.999 with an open upper bound")
+    if not open_lower_bound and cdf[0] != 0.0:
+        raise ValueError(f"CDF[0]={cdf[0]} must be 0 with a closed lower bound")
+    if not open_upper_bound and cdf[-1] != 1.0:
+        raise ValueError(f"CDF[-1]={cdf[-1]} must be 1 with a closed upper bound")
+
+
+def _finish_cdf(
+    raw_cdf: list[float],
+    *,
+    cdf_size: int,
+    open_lower_bound: bool,
+    open_upper_bound: bool,
+) -> list[float]:
+    cdf = _standardize_cdf(
+        raw_cdf,
+        open_lower_bound=open_lower_bound,
+        open_upper_bound=open_upper_bound,
+    )
+    _check_cdf(
+        cdf,
+        cdf_size=cdf_size,
+        open_lower_bound=open_lower_bound,
+        open_upper_bound=open_upper_bound,
+    )
     return cdf
+
+
+def _tidy(value: float) -> float:
+    """Drop float noise such as 26.900000000000002."""
+    return float(f"{value:.10g}")
+
+
+def discrete_outcomes(question: dict[str, Any]) -> list[float]:
+    """The values a discrete question can resolve to inside its bounds."""
+    n = int(question["cdf_size"]) - 1
+    lower = float(question["lower_bound"])
+    step = (float(question["upper_bound"]) - lower) / n
+    return [_tidy(lower + (i + 0.5) * step) for i in range(n)]
+
+
+def build_discrete_cdf(raw_probs: Any, question: dict[str, Any]) -> list[float]:
+    """Build a CDF from one probability per outcome of a discrete question.
+
+    Keys are outcome values ("0", "1", "2.5"), plus "below" / "above" for an open
+    bound. Outcomes left out get the small floor that Metaculus requires.
+    """
+    if not isinstance(raw_probs, dict) or not raw_probs:
+        raise ValueError("'outcome_probabilities' must be a non-empty dict.")
+    values = discrete_outcomes(question)
+    step = _tidy(values[1] - values[0]) if len(values) > 1 else 1.0
+    weights = [0.0] * len(values)
+    outside = {"below": 0.0, "above": 0.0}
+    for key, val in raw_probs.items():
+        prob = float(val)
+        if math.isnan(prob) or not (0.0 <= prob <= 1.0):
+            raise ValueError(f"Outcome '{key}' probability {val} must be in [0, 1].")
+        name = str(key).strip().lower().replace(",", "")
+        if name in outside:
+            side = "open_lower_bound" if name == "below" else "open_upper_bound"
+            if prob > 0 and not question[side]:
+                raise ValueError(f"'{name}' has probability {prob}, but that bound is closed.")
+            outside[name] += prob
+            continue
+        x = float(name)
+        idx = round((x - values[0]) / step)
+        if not (0 <= idx < len(values)) or abs(values[idx] - x) > 0.01 * step:
+            raise ValueError(
+                f"'{key}' is not an outcome. Outcomes run from {values[0]} to {values[-1]} "
+                f"in steps of {step}; use 'below' / 'above' for values outside."
+            )
+        weights[idx] += prob
+    total = sum(weights) + sum(outside.values())
+    if not (0.97 <= total <= 1.03):
+        raise ValueError(f"Outcome probabilities sum to {total:.4f}, not 1.")
+    running = outside["below"] / total
+    raw_cdf = [running]
+    for w in weights:
+        running += w / total
+        raw_cdf.append(running)
+    return _finish_cdf(
+        raw_cdf,
+        cdf_size=int(question["cdf_size"]),
+        open_lower_bound=bool(question["open_lower_bound"]),
+        open_upper_bound=bool(question["open_upper_bound"]),
+    )
+
+
+def _cdf_quantile(cdf: list[float], p: float, question: dict[str, Any]) -> float | None:
+    """Value at cumulative probability p, or None when it lies outside the bounds."""
+    if p < cdf[0] or p > cdf[-1]:
+        return None
+    lower, upper = float(question["lower_bound"]), float(question["upper_bound"])
+    zero = question.get("zero_point")
+    for i in range(1, len(cdf)):
+        if cdf[i] >= p:
+            loc = (i - 1 + (p - cdf[i - 1]) / (cdf[i] - cdf[i - 1])) / (len(cdf) - 1)
+            if zero is None:
+                return lower + (upper - lower) * loc
+            ratio = (upper - zero) / (lower - zero)
+            return lower + (upper - lower) * (ratio**loc - 1.0) / (ratio - 1.0)
+    return None
+
+
+def describe_cdf(cdf: list[float], question: dict[str, Any]) -> str:
+    """What a final CDF says, in the question's own units, to catch unit slips."""
+    outside = f"below={cdf[0]:.1%} above={1 - cdf[-1]:.1%}"
+    if question["type"] == "discrete" and len(cdf) - 1 <= MAX_LISTED_OUTCOMES:
+        pmf = [(cdf[i + 1] - cdf[i], v) for i, v in enumerate(discrete_outcomes(question))]
+        top = sorted(sorted(pmf, reverse=True)[:7], key=lambda x: x[1])
+        return " ".join(f"{v:g}:{pr:.1%}" for pr, v in top) + f" | {outside}"
+
+    def show(p: float) -> str:
+        val = _cdf_quantile(cdf, p, question)
+        if val is None:
+            return "outside"
+        if question["type"] == "date":
+            return datetime.fromtimestamp(val, tz=timezone.utc).strftime("%Y-%m-%d")
+        return f"{val:,.6g}" if abs(val) < 1e6 else f"{val:,.0f}"
+
+    marks = " ".join(f"P{round(p * 100)}={show(p)}" for p in (0.05, 0.25, 0.5, 0.75, 0.95))
+    return f"{marks} | {outside}"
 
 
 # ---------------------------------------------------------------------------
@@ -849,11 +1072,11 @@ def parse_percentiles_input(
     else:
         raise ValueError("percentiles must be a dict (e.g. {'10': v, ...}) or list")
 
-    for k, v in items:
-        ks = str(k).strip().lower().lstrip("p").rstrip("%")
-        p = float(ks)
-        if p > 1.0:
-            p = p / 100.0
+    keys = [float(str(k).strip().lower().lstrip("p").rstrip("%")) for k, _ in items]
+    # "1" next to "5" and "99" means 1%, so the scale is read from the whole set.
+    scale = 100.0 if any(k > 1.0 for k in keys) else 1.0
+    for (k, v), key in zip(items, keys):
+        p = key / scale
         if is_date:
             if isinstance(v, (int, float)):
                 val = float(v)
@@ -960,21 +1183,33 @@ def build_metaculus_payload(
         return {"probability_yes_per_category": norm}, f"mc=({summary})"
 
     if q_type in ("numeric", "discrete", "date"):
-        if "percentiles" not in pred:
-            raise ValueError(f"{q_type} prediction missing 'percentiles'.")
-        pairs = parse_percentiles_input(pred["percentiles"], is_date=(q_type == "date"))
-        cdf = build_standardized_cdf(
-            pairs,
-            lower_bound=float(question["lower_bound"]),
-            upper_bound=float(question["upper_bound"]),
-            open_lower_bound=bool(question["open_lower_bound"]),
-            open_upper_bound=bool(question["open_upper_bound"]),
-            zero_point=question.get("zero_point"),
-            cdf_size=int(question.get("cdf_size") or DEFAULT_CDF_SIZE),
-        )
-        p_sorted = sorted(pairs, key=lambda x: x[0])
-        summary = f"{q_type}(cdf_len={len(cdf)}, cdf[0]={cdf[0]:.4f}, cdf[-1]={cdf[-1]:.4f}, p10..p90={p_sorted[0][1]}..{p_sorted[-1][1]})"
-        return {"continuous_cdf": cdf}, summary
+        cdf_size = int(question.get("cdf_size") or DEFAULT_CDF_SIZE)
+        if pred.get("continuous_cdf"):  # Written by combine
+            cdf = [float(x) for x in pred["continuous_cdf"]]
+            _check_cdf(
+                cdf,
+                cdf_size=cdf_size,
+                open_lower_bound=bool(question["open_lower_bound"]),
+                open_upper_bound=bool(question["open_upper_bound"]),
+            )
+        elif q_type == "discrete" and pred.get("outcome_probabilities"):
+            cdf = build_discrete_cdf(pred["outcome_probabilities"], question)
+        elif pred.get("percentiles"):
+            cdf = build_standardized_cdf(
+                parse_percentiles_input(pred["percentiles"], is_date=(q_type == "date")),
+                lower_bound=float(question["lower_bound"]),
+                upper_bound=float(question["upper_bound"]),
+                open_lower_bound=bool(question["open_lower_bound"]),
+                open_upper_bound=bool(question["open_upper_bound"]),
+                zero_point=question.get("zero_point"),
+                cdf_size=cdf_size,
+            )
+        else:
+            raise ValueError(
+                f"{q_type} prediction missing 'percentiles'"
+                + (" or 'outcome_probabilities'." if q_type == "discrete" else ".")
+            )
+        return {"continuous_cdf": cdf}, f"{q_type}({describe_cdf(cdf, question)})"
 
     raise ValueError(f"Unsupported question type: {q_type}")
 
@@ -989,9 +1224,106 @@ def load_predictions_list(predictions_file: Path) -> list[dict[str, Any]]:
     raw = json.loads(predictions_file.read_text(encoding="utf-8"))
     if isinstance(raw, dict) and "predictions" in raw:
         return list(raw["predictions"])
+    if isinstance(raw, dict) and "question_id" in raw:
+        return [raw]
     if isinstance(raw, list):
         return raw
-    raise ValueError("Predictions JSON must be a list or {'predictions': [...]}.")
+    raise ValueError(
+        "Predictions JSON must be one prediction, a list or {'predictions': [...]}."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Question Folders: several independent forecasts, one review, one submission
+#   <root>/<question_id>/question.json     written by fetch --split-dir
+#                       /forecast_<n>.json written by each forecaster
+#                       /combined.json     written by combine (+ summary.txt)
+#                       /review.json       written by the critic
+#                       /final.json        written by finish
+# ---------------------------------------------------------------------------
+
+FORECAST_FIELDS = (
+    "probability_yes",
+    "option_probabilities",
+    "outcome_probabilities",
+    "percentiles",
+    "continuous_cdf",
+)
+
+
+def forecasters_for(question: dict[str, Any]) -> int:
+    if "minibench" in str(question.get("tournament") or "").lower():
+        return MINIBENCH_FORECASTERS
+    return SEASON_FORECASTERS
+
+
+def write_question_folders(questions: list[dict[str, Any]], root: Path) -> list[str]:
+    """Give every question its own folder and return one plan line per question."""
+    lines: list[str] = []
+    for q in questions:
+        folder = root / str(q["question_id"])
+        folder.mkdir(parents=True, exist_ok=True)
+        for name in ("combined.json", "summary.txt", "review.json", "final.json"):
+            (folder / name).unlink(missing_ok=True)
+        for old in folder.glob("forecast_*.json"):
+            old.unlink()
+        (folder / "question.json").write_text(
+            json.dumps({"questions": [q]}, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        n = forecasters_for(q)
+        plan = f"{n} forecasters + critic" if n > 1 else "1 forecaster, no critic"
+        lines.append(
+            f"q={q['question_id']} | {plan} | closes in {q.get('minutes_until_close')} min "
+            f"| {q['tournament']} | {q['type']} | {q['title']} | {folder.as_posix()}"
+        )
+    return lines
+
+
+def load_folder_question(folder: Path) -> dict[str, Any]:
+    qmap = load_questions_map(folder / "question.json")
+    if len(qmap) != 1:
+        raise ValueError(f"{folder}/question.json must hold exactly one question.")
+    return next(iter(qmap.values()))
+
+
+def _logit(p: float) -> float:
+    return math.log(p / (1.0 - p))
+
+
+def combine_predictions(
+    preds: list[dict[str, Any]], question: dict[str, Any]
+) -> tuple[dict[str, Any], str]:
+    """Merge valid forecasts of one question. Returns (forecast fields, disagreement).
+
+    Binary and multiple choice take the median, so one odd forecaster cannot drag the
+    result. Distributions take the average of the CDFs, which keeps some probability
+    on every forecaster's range when they disagree.
+    """
+    payloads = [build_metaculus_payload(p, question)[0] for p in preds]
+    if question["type"] == "binary":
+        logits = [_logit(x["probability_yes"]) for x in payloads]
+        merged = 1.0 / (1.0 + math.exp(-statistics.median(logits)))
+        gap = max(logits) - min(logits)
+        return {"probability_yes": round(merged, 4)}, "large" if gap > 1.0 else "small"
+    if question["type"] == "multiple_choice":
+        per = [x["probability_yes_per_category"] for x in payloads]
+        med = {o: statistics.median(x[o] for x in per) for o in question["options"]}
+        total = sum(med.values())
+        gap = max(max(x[o] for x in per) - min(x[o] for x in per) for o in med)
+        return (
+            {"option_probabilities": {o: v / total for o, v in med.items()}},
+            "large" if gap > 0.2 else "small",
+        )
+    cdfs = [x["continuous_cdf"] for x in payloads]
+    mean = [round(sum(col) / len(cdfs), 10) for col in zip(*cdfs)]
+
+    def distance(a: list[float], b: list[float]) -> float:
+        pa = [a[0]] + [y - x for x, y in zip(a, a[1:])] + [1 - a[-1]]
+        pb = [b[0]] + [y - x for x, y in zip(b, b[1:])] + [1 - b[-1]]
+        return 0.5 * sum(abs(x - y) for x, y in zip(pa, pb))
+
+    gap = max((distance(a, b) for a in cdfs for b in cdfs), default=0.0)
+    return {"continuous_cdf": mean}, "large" if gap > 0.5 else "small"
 
 
 # ---------------------------------------------------------------------------
@@ -1145,6 +1477,9 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         print(
             f"Fetched {len(questions)} question(s) from {tournaments} -> {out_path}"
         )
+        if args.split_dir:
+            for line in write_question_folders(questions, Path(args.split_dir)):
+                print(line)
     else:
         print(text)
     return 0
@@ -1285,6 +1620,99 @@ def cmd_submit(args: argparse.Namespace) -> int:
     return 1 if failed > 0 else 0
 
 
+def cmd_combine(args: argparse.Namespace) -> int:
+    folder = Path(args.dir)
+    question = load_folder_question(folder)
+    preds: list[dict[str, Any]] = []
+    lines: list[str] = []
+    for path in sorted(folder.glob("forecast_*.json")):
+        try:
+            pred = load_predictions_list(path)[0]
+            if int(pred["question_id"]) != question["question_id"]:
+                raise ValueError(f"is for question {pred['question_id']}")
+            _, summary = build_metaculus_payload(pred, question)
+        except Exception as exc:
+            print(f"ERR  {path.name}: {exc}", file=sys.stderr)
+            continue
+        preds.append(pred)
+        lines.append(f"{path.stem}: {summary}")
+    if not preds:
+        print(f"ERR  no usable forecast_*.json in {folder}", file=sys.stderr)
+        return 1
+
+    merged, gap = combine_predictions(preds, question)
+    if len(preds) == 1:
+        reasoning = str(preds[0]["reasoning"]).strip()
+    else:
+        parts = [
+            f"### {line}\n{str(pred['reasoning']).strip()[:1800]}"
+            for line, pred in zip(lines, preds)
+        ]
+        reasoning = "Combined from independent forecasts.\n\n" + "\n\n".join(parts)
+    combined = {
+        "question_id": question["question_id"],
+        "post_id": question["post_id"],
+        "type": question["type"],
+        **merged,
+        "reasoning": reasoning,
+        "method": f"{len(preds)} independent forecast(s): " + "; ".join(lines),
+    }
+    _, summary = build_metaculus_payload(combined, question)
+    lines.append(f"COMBINED ({len(preds)} forecast(s), {gap} disagreement): {summary}")
+    (folder / "combined.json").write_text(
+        json.dumps(combined, indent=1, ensure_ascii=False), encoding="utf-8"
+    )
+    (folder / "summary.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n".join(lines))
+    return 0
+
+
+def cmd_finish(args: argparse.Namespace) -> int:
+    """Apply review.json, if there is one, to combined.json and submit the result.
+
+    A missing or unusable review never costs the question: the combined forecast goes in.
+    """
+    folder = Path(args.dir)
+    question = load_folder_question(folder)
+    if not (folder / "combined.json").is_file() and cmd_combine(args) != 0:
+        return 1
+    combined = load_predictions_list(folder / "combined.json")[0]
+    final = dict(combined)
+    outcome = "no separate review"
+    review_path = folder / "review.json"
+    if review_path.is_file():
+        try:
+            review = json.loads(review_path.read_text(encoding="utf-8"))
+            changed = str(review.get("decision") or "").strip().lower() == "change"
+            source = review if changed else combined
+            candidate = {
+                "question_id": question["question_id"],
+                "post_id": question["post_id"],
+                "type": question["type"],
+                **{k: source[k] for k in FORECAST_FIELDS if source.get(k) is not None},
+                "reasoning": review.get("reasoning") or combined["reasoning"],
+            }
+            build_metaculus_payload(candidate, question)
+            final = candidate
+            outcome = "review changed the forecast" if changed else "review kept the forecast"
+        except Exception as exc:
+            print(
+                f"[warn] review.json not used ({exc}); submitting the combined forecast.",
+                file=sys.stderr,
+            )
+    print(f"q={question['question_id']}: {outcome}")
+    final.pop("method", None)
+    final["reasoning"] = (
+        f"{str(final['reasoning']).strip()}\n\n---\nMethod: {combined['method']}; {outcome}."
+    )
+    (folder / "final.json").write_text(
+        json.dumps(final, indent=1, ensure_ascii=False), encoding="utf-8"
+    )
+    args.questions = str(folder / "question.json")
+    args.predictions = str(folder / "final.json")
+    return cmd_submit(args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Metaculus FutureEval CLI helper for Claude Cloud Routines"
@@ -1322,6 +1750,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_fet.add_argument("--with-asknews", action="store_true")
     p_fet.add_argument("--out", default="/tmp/metac_questions.json")
     p_fet.add_argument(
+        "--split-dir",
+        default=None,
+        help="Also write one folder per question here, for combine / finish",
+    )
+    p_fet.add_argument(
         "--skip-auth-check",
         action="store_true",
         help="Do not call /users/me/ before fetching",
@@ -1335,6 +1768,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--questions", required=True)
     p_val.add_argument("--predictions", required=True)
     p_val.set_defaults(func=cmd_validate)
+
+    p_com = sub.add_parser("combine", help="Merge the forecast_*.json of one question folder")
+    p_com.add_argument("--dir", required=True, help="Folder written by fetch --split-dir")
+    p_com.set_defaults(func=cmd_combine)
+
+    p_fin = sub.add_parser("finish", help="Apply review.json to a question folder and submit")
+    p_fin.add_argument("--dir", required=True, help="Folder written by fetch --split-dir")
+    p_fin.add_argument("--dry-run", action="store_true")
+    p_fin.add_argument("--force", action="store_true", help="Allow re-forecasting")
+    p_fin.add_argument("--public-comment", action="store_true")
+    p_fin.set_defaults(func=cmd_finish)
 
     p_sub = sub.add_parser("submit", help="Validate and submit predictions to Metaculus")
     p_sub.add_argument("--questions", required=True)

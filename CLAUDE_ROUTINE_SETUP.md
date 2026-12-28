@@ -5,19 +5,26 @@ PC가 꺼져 있어도 Anthropic 클라우드에서 매시간 돌면서, Claude 
 ## 구성
 - **예약 작업:** `Metaculus FutureEval 예측 봇` (`trig_012u7TFLdzpMUxd1EtvVVU34`)
   - 관리 화면: https://claude.ai/code/routines/trig_012u7TFLdzpMUxd1EtvVVU34
-  - 일정: 매시 07분 (`7 * * * *`, UTC 기준이지만 분 단위라 한국 시간도 같음), 모델 Sonnet 5.5, 커넥터 없음
+  - 일정: 매시 07분 (`7 * * * *`, UTC 기준이지만 분 단위라 한국 시간도 같음), 진행 모델 Sonnet 5.6, 커넥터 없음
   - 저장소: `windload7-sys/metac-bot-template` (실행마다 새로 받아옴 → 이 저장소에 push하면 다음 실행부터 반영)
 - **클라우드 환경:** `metaculus-bot` (`env_01DWqhsTmToT9rrKC3iW6L8c`)
   - 네트워크: 제한됨 + 허용 도메인 `www.metaculus.com`
   - 네트워크 시크릿: `www.metaculus.com`에 `Authorization: Token <봇 토큰>` 헤더를 프록시가 붙임 (세션 안에서는 토큰이 보이지 않음)
 - **동작:** `claude_bot.py fetch`가 먼저 `/api/users/me/`로 인증을 확인하고(실패 시 종료 코드 3), 미예측 오픈 문제를 가져옵니다.
-  - 0개면 바로 종료 → 빈 실행은 몇 초, 명령 1~2회
-  - 있으면 `CLAUDE_ROUTINE_PROMPT.md` 절차대로 웹 조사 → 예측 → `validate` → `submit`
-- 시즌 자동 탐지: 이름에 "FutureEval Bot Tournament"가 들어간 진행 중 토너먼트 + `minibench`
+  - 0개면 바로 종료 → 빈 실행은 명령 1회
+  - 있으면 `CLAUDE_ROUTINE_PROMPT.md` 절차대로 진행 (2026-12-28 강화)
+- **예측 절차:** 조사와 판단은 Opus 5.6 전담 에이전트(`.claude/agents/`)가 하고, 진행 모델은 시작·합치기·제출만 맡음
+  1. `forecaster`가 문제마다 따로 조사해 `forecast_<n>.json`을 씀. 시즌 문제는 3개, MiniBench는 1개 (`claude_bot.py`의 `SEASON_FORECASTERS`, `MINIBENCH_FORECASTERS`)
+  2. `combine`이 합침. 예/아니오와 객관식은 가운데 값, 숫자와 날짜는 분포의 평균
+  3. 시즌 문제는 `critic`이 오류를 찾아 유지하거나 고침 (`review.json`)
+  4. `finish`가 검사하고 제출. 검토가 없거나 깨져도 합친 예측은 제출됨
+- 시즌 자동 탐지: 이름에 "FutureEval Bot Tournament"가 들어간 진행 중 토너먼트 + 목록에 아직 없는 시즌(`spring-futureeval-2027` 같은 이름으로 직접 확인) + `minibench`
+- 대회 하나를 읽지 못해도 나머지는 계속 진행함. 전부 실패할 때만 오류로 끝남
 
 ## 문제 패턴 (2026-12 실측)
 - Fall 2026 (33121, 2027-03-05 마감): 하루 약 3개(최대 8개), 각 문제 정확히 3시간 오픈
-- MiniBench: 몰아서 나옴 (12-14 하루 31개), 각 3시간 오픈
+- MiniBench: 격주 월요일부터 사흘쯤에 60개가 하나씩 나옴 (12-14 하루 31개), 각 3시간 오픈. 12-14 회차는 2주 안에 57개가 결과까지 나옴
+- Spring 2027: 문제는 2027-01-25부터
 - 매시간 확인하면 모든 문제를 2~3번 잡을 수 있음
 
 ## 쓰지 않는 예전 경로
