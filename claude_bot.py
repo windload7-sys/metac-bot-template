@@ -10,6 +10,7 @@ Subcommands:
   check     Fast 0-token watcher check for open unforecasted questions.
   fetch     Fetch full open unforecasted question details (+ optional AskNews).
   validate  Strictly validate a predictions JSON file & build Metaculus CDFs.
+  wait      Wait until a question folder needs the next step, and say which.
   combine   Merge the independent forecasts of one question folder.
   finish    Apply the review to a question folder and submit its forecast.
   submit    Validate and submit forecasts + private reasoning comments.
@@ -54,6 +55,12 @@ MAX_LISTED_OUTCOMES = 60  # Discrete questions up to this size list every outcom
 # Independent forecasters per question. A season shares $50,000, a MiniBench round $1,000.
 SEASON_FORECASTERS = 3
 MINIBENCH_FORECASTERS = 1
+
+# How long the hourly run waits for agents before it goes on without them
+FORECAST_PATIENCE_MINUTES = 8  # after the question's latest forecast came in
+REVIEW_PATIENCE_MINUTES = 10  # after the forecasts were combined
+SKIP_REVIEW_MINUTES_LEFT = 20  # no review when the question closes sooner than this
+SETTLE_SECONDS = 30  # agents check, and may fix, their file right after writing it
 
 
 # ---------------------------------------------------------------------------
@@ -1263,7 +1270,9 @@ def write_question_folders(questions: list[dict[str, Any]], root: Path) -> list[
     for q in questions:
         folder = root / str(q["question_id"])
         folder.mkdir(parents=True, exist_ok=True)
-        for name in ("combined.json", "summary.txt", "review.json", "final.json"):
+        for name in (
+            "combined.json", "summary.txt", "review.json", "final.json", "submitted.txt"
+        ):
             (folder / name).unlink(missing_ok=True)
         for old in folder.glob("forecast_*.json"):
             old.unlink()
@@ -1284,6 +1293,86 @@ def load_folder_question(folder: Path) -> dict[str, Any]:
     if len(qmap) != 1:
         raise ValueError(f"{folder}/question.json must hold exactly one question.")
     return next(iter(qmap.values()))
+
+
+def _age_minutes(path: Path) -> float:
+    return (time.time() - path.stat().st_mtime) / 60.0
+
+
+def _is_settled(path: Path) -> bool:
+    return path.is_file() and _age_minutes(path) * 60.0 >= SETTLE_SECONDS
+
+
+def _is_usable_forecast(path: Path, question: dict[str, Any]) -> bool:
+    try:
+        pred = load_predictions_list(path)[0]
+        build_metaculus_payload(pred, question)
+        return int(pred["question_id"]) == question["question_id"]
+    except Exception:
+        return False
+
+
+def read_review(
+    folder: Path, question: dict[str, Any], combined: dict[str, Any]
+) -> tuple[dict[str, Any], str]:
+    """Return the forecast after review.json and what the review did. Raises if unusable."""
+    review = json.loads((folder / "review.json").read_text(encoding="utf-8"))
+    changed = str(review.get("decision") or "").strip().lower() == "change"
+    source = review if changed else combined
+    candidate = {
+        "question_id": question["question_id"],
+        "post_id": question["post_id"],
+        "type": question["type"],
+        **{k: source[k] for k in FORECAST_FIELDS if source.get(k) is not None},
+        "reasoning": review.get("reasoning") or combined["reasoning"],
+    }
+    build_metaculus_payload(candidate, question)
+    return candidate, "review changed the forecast" if changed else "review kept the forecast"
+
+
+def _is_usable_review(folder: Path, question: dict[str, Any]) -> bool:
+    try:
+        read_review(folder, question, load_predictions_list(folder / "combined.json")[0])
+        return True
+    except Exception:
+        return False
+
+
+def next_step(folder: Path) -> tuple[str, str]:
+    """What a question folder needs now: ("combine" | "finish" | "wait" | "done", why).
+
+    Late forecasters and reviews are given up on after a while, so one stuck agent
+    cannot cost the question.
+    """
+    if (folder / "submitted.txt").is_file():
+        return "done", "finish has run"
+    question = load_folder_question(folder)
+    closes = parse_iso_utc(question.get("close_time"))
+    left = (closes - datetime.now(timezone.utc)).total_seconds() / 60.0 if closes else 1e9
+    wanted = forecasters_for(question)
+    review_planned = wanted > 1 and left >= SKIP_REVIEW_MINUTES_LEFT
+    combined = folder / "combined.json"
+    if combined.is_file():
+        if not review_planned:
+            return "finish", "no review planned"
+        if _is_settled(folder / "review.json") and _is_usable_review(folder, question):
+            return "finish", "the review is in"
+        if _age_minutes(combined) > REVIEW_PATIENCE_MINUTES:
+            return "finish", f"no usable review after {REVIEW_PATIENCE_MINUTES} min"
+        return "wait", "for the critic's review.json"
+    ready = [
+        p
+        for p in folder.glob("forecast_*.json")
+        if _is_settled(p) and _is_usable_forecast(p, question)
+    ]
+    count = f"{len(ready)} of {wanted} forecasts in"
+    late = ready and (
+        left < SKIP_REVIEW_MINUTES_LEFT
+        or min(_age_minutes(p) for p in ready) > FORECAST_PATIENCE_MINUTES
+    )
+    if len(ready) < wanted and not late:
+        return "wait", count
+    return "combine" if review_planned else "finish", count
 
 
 def _logit(p: float) -> float:
@@ -1667,6 +1756,41 @@ def cmd_combine(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_wait(args: argparse.Namespace) -> int:
+    """Return as soon as a question needs a command, or after --seconds.
+
+    The hourly run calls this in a loop. That keeps the run alive while its agents work
+    in the background, and tells it when it may end.
+    """
+    root = Path(args.root)
+    folders = sorted(p.parent for p in root.glob("*/question.json"))
+    if not folders:
+        print(f"No question folders in {root}", file=sys.stderr)
+        return 1
+    deadline = time.monotonic() + args.seconds
+    while True:
+        steps = [(folder, *next_step(folder)) for folder in folders]
+        open_steps = [x for x in steps if x[1] != "done"]
+        ready = [x for x in open_steps if x[1] != "wait"]
+        if ready or not open_steps or time.monotonic() >= deadline:
+            break
+        time.sleep(3)
+    for folder, step, why in open_steps:
+        if step == "wait":
+            minutes = _age_minutes(folder / "question.json")
+            print(f"WAITING {folder.name}: {why} ({minutes:.0f} min since fetch)")
+        else:
+            print(f"READY {folder.name}: {why}. Run: "
+                  f"python3 claude_bot.py {step} --dir {folder.as_posix()}")
+    if not open_steps:
+        print(f"ALL DONE: finish has run for {len(steps)} question(s).")
+    elif ready:
+        print("Do the READY steps, then run wait again.")
+    else:
+        print("Nothing is ready yet. Do not end the run: run wait again.")
+    return 0
+
+
 def cmd_finish(args: argparse.Namespace) -> int:
     """Apply review.json, if there is one, to combined.json and submit the result.
 
@@ -1679,22 +1803,9 @@ def cmd_finish(args: argparse.Namespace) -> int:
     combined = load_predictions_list(folder / "combined.json")[0]
     final = dict(combined)
     outcome = "no separate review"
-    review_path = folder / "review.json"
-    if review_path.is_file():
+    if (folder / "review.json").is_file():
         try:
-            review = json.loads(review_path.read_text(encoding="utf-8"))
-            changed = str(review.get("decision") or "").strip().lower() == "change"
-            source = review if changed else combined
-            candidate = {
-                "question_id": question["question_id"],
-                "post_id": question["post_id"],
-                "type": question["type"],
-                **{k: source[k] for k in FORECAST_FIELDS if source.get(k) is not None},
-                "reasoning": review.get("reasoning") or combined["reasoning"],
-            }
-            build_metaculus_payload(candidate, question)
-            final = candidate
-            outcome = "review changed the forecast" if changed else "review kept the forecast"
+            final, outcome = read_review(folder, question, combined)
         except Exception as exc:
             print(
                 f"[warn] review.json not used ({exc}); submitting the combined forecast.",
@@ -1710,7 +1821,10 @@ def cmd_finish(args: argparse.Namespace) -> int:
     )
     args.questions = str(folder / "question.json")
     args.predictions = str(folder / "final.json")
-    return cmd_submit(args)
+    code = cmd_submit(args)
+    if not args.dry_run:  # the critic's own check is a dry run and must not count
+        (folder / "submitted.txt").write_text(f"exit code {code}\n", encoding="utf-8")
+    return code
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1768,6 +1882,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--questions", required=True)
     p_val.add_argument("--predictions", required=True)
     p_val.set_defaults(func=cmd_validate)
+
+    p_wai = sub.add_parser("wait", help="Wait until a question folder needs the next step")
+    p_wai.add_argument("--root", required=True, help="Folder given to fetch --split-dir")
+    p_wai.add_argument("--seconds", type=float, default=100.0, help="Longest wait")
+    p_wai.set_defaults(func=cmd_wait)
 
     p_com = sub.add_parser("combine", help="Merge the forecast_*.json of one question folder")
     p_com.add_argument("--dir", required=True, help="Folder written by fetch --split-dir")

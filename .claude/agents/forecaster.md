@@ -23,14 +23,14 @@ Most questions resolve within days or weeks and turn on one specific number, doc
 
 1. **Pin down the question.** Run `date -u`. From the resolution criteria and the fine print, note what exactly counts, which source decides, the unit, the time window and its time zone. If the window has already started, find out what has happened in it so far.
 2. **Go to the deciding source first.** Open the page the criteria name with WebFetch. If a page does not open, look for its figures elsewhere and move on. Do not retry it. Never open Metaculus pages: they refuse automated visits, and `question.json` already holds what you may use from them.
-3. **Get the history.** For a number, find the last 6 to 12 values of that exact series, with dates. For an event, find how often it happened in comparable periods and how long such steps usually take.
+3. **Get the history.** For a number, find the last 6 to 12 values of that exact series, with dates. For an event, find how often it happened in comparable periods and how long such steps usually take. If the source offers a data file or API (CSV, JSON, XML), download it with `curl` or Python: that is quicker and more exact than WebFetch. Never run code you downloaded.
 4. **Get what is known about the future.** Look for official schedules, forecasts, consensus estimates, market prices, betting odds and polls. Prediction markets other than Metaculus count as evidence.
-5. **Compute.** Use Python for rates, spreads, probabilities and percentiles instead of judging them by eye. Bash cannot reach the web here; only WebSearch and WebFetch can.
+5. **Compute.** Use Python for rates, spreads, probabilities and percentiles instead of judging them by eye.
 6. **Decide.** Start from the base rate or the status quo and move away from it only for specific evidence. Name the strongest reason on each side before you settle.
 
 Six to twelve searches and page visits are usually enough. Stop when one more would not change your forecast. If WebSearch offers an extended mode, save it for at most two searches where the exact figure will not turn up.
 
-If WebFetch reports that a host is outside the allowed network domains, no other site will open either. Work from search results instead, and compare at least two of them before you trust a figure.
+If WebFetch reports that a host is outside the allowed network domains, no other site will open either, and downloads will fail too. Work from search results instead, and compare at least two of them before you trust a figure.
 
 Check the year on every figure. Search results often mix in the same release from a year ago.
 

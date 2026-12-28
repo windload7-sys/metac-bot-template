@@ -28,19 +28,27 @@ Give each forecaster its own file number and its own starting point:
 
 Add nothing else to the prompt. In particular, never pass one forecaster's result or your own guess to another.
 
-Run up to six forecasters at the same time, across questions. Wait for them to finish; do not end the run while one is still working.
+Run up to six forecasters at the same time, across questions. When there is room again, launch those of the next question.
 
-## 3. Combine, review, submit
+## 3. Wait, combine, review, submit
 
-As soon as all forecasters of a question are done:
+An agent that works for more than two minutes moves to the background, and its Agent call returns early. That is normal. But if you end your turn while agents are working, the run may be shut down before anything is submitted. Keep it going with this command:
 
-1. Combine: `python3 claude_bot.py combine --dir /tmp/metac/12345`
-   - A forecaster that left no usable file is skipped. If none did, launch one forecaster again, once.
-2. If the plan says critic, launch the `critic` agent with the prompt `Question folder: /tmp/metac/12345.` Skip the critic if the question closes in less than 20 minutes.
-3. Submit: `python3 claude_bot.py finish --dir /tmp/metac/12345`
-   - This applies the review, checks the forecast and sends it. If the review is missing or broken, it sends the combined forecast.
+```bash
+python3 claude_bot.py wait --root /tmp/metac
+```
 
-Submit each question when it is ready. Do not wait for the others.
+It returns as soon as a question needs something, and after 100 seconds at the latest. Run the commands in its `READY` lines, then run `wait` again. Do not end your turn before it prints `ALL DONE`.
+
+The steps for one question:
+
+1. `combine` merges its forecasts.
+2. If its plan says critic, launch the `critic` agent right after `combine`, with the prompt `Question folder: /tmp/metac/12345.` Skip the critic if the question closes in less than 20 minutes.
+3. `finish` applies the review, checks the forecast and submits it. If the review is missing or broken, it submits the combined forecast.
+
+A question with one forecaster goes straight to `finish`.
+
+If all agents of a question have ended and `wait` still counts no forecast, launch one forecaster again, once. If that fails too, leave the question to the next run and end when only such questions are left.
 
 A run should end within 50 minutes, because the next one starts after an hour. After 35 minutes, start no new question. The next run will take it.
 

@@ -12,8 +12,10 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -694,6 +696,78 @@ class TestQuestionFolders(unittest.TestCase):
         for broken in ("{not json", {"decision": "change", "probability_yes": 97}, "[]"):
             final = self._final(self._folder(self.BINARY, rows, broken))
             self.assertAlmostEqual(final["probability_yes"], 0.6, msg=str(broken))
+
+    # --- waiting for the agents ---
+
+    MINI = {**BINARY, "question_id": 90, "tournament": "minibench"}
+    YES = {"probability_yes": 0.6}
+
+    @staticmethod
+    def _age(folder: Path, minutes: float, *names: str) -> None:
+        then = time.time() - minutes * 60
+        for name in names:
+            os.utime(folder / name, (then, then))
+
+    def _step(self, folder: Path) -> str:
+        return claude_bot.next_step(folder)[0]
+
+    def test_wait_until_all_forecasts_are_in(self) -> None:
+        folder = self._folder(self.BINARY, [self.YES, self.YES, {"probability_yes": 60}])
+        names = [f"forecast_{i}.json" for i in (1, 2, 3)]
+        self._age(folder, 2, *names)
+        self.assertEqual(claude_bot.next_step(folder), ("wait", "2 of 3 forecasts in"))
+        fixed = (folder / names[0]).read_text(encoding="utf-8")
+        (folder / names[2]).write_text(fixed, encoding="utf-8")
+        self.assertEqual(self._step(folder), "wait", "a file just written may still change")
+        self._age(folder, 2, names[2])
+        self.assertEqual(self._step(folder), "combine")
+
+    def test_late_agents_are_not_waited_for_forever(self) -> None:
+        folder = self._folder(self.BINARY, [self.YES])
+        self._age(folder, claude_bot.FORECAST_PATIENCE_MINUTES + 1, "forecast_1.json")
+        self.assertEqual(self._step(folder), "combine")
+        self._run("combine", "--dir", str(folder))
+        self.assertEqual(self._step(folder), "wait")
+        self._age(folder, claude_bot.REVIEW_PATIENCE_MINUTES + 1, "combined.json")
+        self.assertEqual(self._step(folder), "finish")
+
+    def test_only_a_usable_review_ends_the_wait(self) -> None:
+        folder = self._folder(self.BINARY, [self.YES] * 3)
+        self._run("combine", "--dir", str(folder))
+        for review, step in (
+            ("{not json", "wait"),
+            (json.dumps({"decision": "change", "probability_yes": 97}), "wait"),
+            (json.dumps({"decision": "keep", "reasoning": self.WHY}), "finish"),
+        ):
+            (folder / "review.json").write_text(review, encoding="utf-8")
+            self._age(folder, 1, "review.json")
+            self._run("finish", "--dir", str(folder), "--dry-run")  # the critic's own check
+            self.assertEqual(self._step(folder), step, review)
+
+    def test_no_review_for_minibench_or_a_question_about_to_close(self) -> None:
+        soon = datetime.now(timezone.utc) + timedelta(minutes=10)
+        closing = {**self.BINARY, "question_id": 91, "close_time": soon.isoformat()}
+        for question in (self.MINI, closing):
+            folder = self._folder(question, [self.YES])
+            self._age(folder, 1, "forecast_1.json")
+            self.assertEqual(self._step(folder), "finish")
+
+    def test_wait_command_says_what_to_run_and_when_to_stop(self) -> None:
+        self.assertEqual(self._run("wait", "--root", str(self.root), "--seconds", "0")[0], 1)
+        first = self._folder(self.MINI, [self.YES])
+        second = self._folder(self.BINARY, [])
+        self._age(first, 1, "forecast_1.json")
+        code, text = self._run("wait", "--root", str(self.root), "--seconds", "0")
+        self.assertEqual(code, 0)
+        self.assertIn(f"finish --dir {first.as_posix()}", text)
+        self.assertIn("WAITING 77: 0 of 3 forecasts in", text)
+        with mock.patch.object(claude_bot, "cmd_submit", return_value=0):
+            self._run("finish", "--dir", str(first))
+        text = self._run("wait", "--root", str(self.root), "--seconds", "0")[1]
+        self.assertNotIn("READY", text)
+        self.assertIn("Do not end the run", text)
+        (second / "submitted.txt").write_text("exit code 0", encoding="utf-8")
+        self.assertIn("ALL DONE", self._run("wait", "--root", str(self.root))[1])
 
 
 if __name__ == "__main__":
