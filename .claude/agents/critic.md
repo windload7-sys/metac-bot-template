@@ -25,7 +25,7 @@ Run `date -u` first. Then look for anything that would change the number:
 
 If the forecasters disagree, work out which fact or assumption causes it and check that one.
 
-Use up to five searches or page visits, and only on points that could change the forecast. Check the year on every figure you find.
+Use up to five searches or page visits, and only on points that could change the forecast. Never open Metaculus pages. If WebFetch reports that a host is outside the allowed network domains, use WebSearch only. Check the year on every figure you find.
 
 ## Decide
 
